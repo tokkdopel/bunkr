@@ -12,7 +12,7 @@ from pydantic.type_adapter import TypeAdapter
 from yarl import URL
 
 from bunkr.api.album import PublicAlbum
-from bunkr.api.errors import ChunkUploadError, FileUploadError
+from bunkr.api.errors import ChunkUploadError, FileUploadError, is_bad_gateway
 from bunkr.api.responses import (
     Album,
     CreateAlbumResponse,
@@ -247,7 +247,7 @@ class BunkrAPI:
                 )
                 break
             except Exception as e:
-                if retry:
+                if retry and not is_bad_gateway(e):
                     continue
                 raise FileUploadError(file) from e
 

@@ -10,7 +10,7 @@ from pydantic import TypeAdapter
 
 from bunkr import aio, progress
 from bunkr.api import ApiProxy, BunkrAPI
-from bunkr.api.errors import ChunkUploadError, FileUploadError
+from bunkr.api.errors import ChunkUploadError, FileUploadError, is_bad_gateway
 from bunkr.api.responses import FileResponse, UploadResponse
 from bunkr.api.upload import Chunk, FileUpload
 from bunkr.logger import utc_now
@@ -82,9 +82,10 @@ class BunkrUploader(ApiProxy):
             logger.debug(msg)
             try:
                 await self._api.upload_chunk(upload, server, chunk)
+                return
 
             except ChunkUploadError as e:
-                if attempt < self.config.chunk_retries - 1:
+                if attempt < self.config.chunk_retries - 1 and not is_bad_gateway(e.__cause__):
                     logger.error(str(e))
                     await asyncio.sleep(self.config.delay)
                     continue
@@ -107,6 +108,8 @@ class BunkrUploader(ApiProxy):
                     msg = f"{cause} (attempt {attempt + 1}/{self.config.retries})"
                     logger.error(msg)
                     await asyncio.sleep(self.config.delay)
+                    if is_bad_gateway(cause):
+                        server = await self._request_upload_server(previous=server)
                     continue
 
                 msg = f"Skipping upload of '{upload.path}' after {self.config.retries} failed attempt(s) ({str(cause)[:40]}"
@@ -114,12 +117,21 @@ class BunkrUploader(ApiProxy):
 
         return UploadResponse(success=False, files=[FileResponse(name=upload.uuid, url=None)])
 
-    async def _request_upload_server(self) -> URL:
-        node_response = await self._api.node()
-        if not node_response.success:
-            raise RuntimeError("Unable to get server to upload")
+    async def _request_upload_server(self, *, previous: URL | None = None) -> URL:
+        # The node endpoint may return the same server after a 502.
+        for _ in range(3):
+            node_response = await self._api.node()
+            if not node_response.success:
+                raise RuntimeError("Unable to get server to upload")
 
-        return node_response.url.with_path("/api/")
+            server = node_response.url.with_path("/api/")
+            if server != previous:
+                if previous is not None:
+                    logger.info("HTTP 502: switching from %s to %s", previous, server)
+                return server
+
+        logger.warning("No alternative server returned after HTTP 502. Retrying %s", server)
+        return server
 
     async def _get_album_id(self, album_name: str) -> int:
         album_name_ci = album_name.casefold()
