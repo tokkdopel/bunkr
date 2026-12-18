@@ -26,6 +26,7 @@ CONSOLE = Console(
     )
 )
 _ROTATE: bool = True
+UPLOAD_DETAIL = {"upload_detail": True}
 
 
 def utc_now() -> datetime.datetime:
@@ -53,7 +54,8 @@ async def setup_logger() -> AsyncGenerator[Callable[[object], None]]:
         console=CONSOLE,
     )
     console_handler.setFormatter(NoTracebackFormatter())
-    logger.addHandler(console_handler)
+    if CONSOLE.is_interactive:
+        console_handler.addFilter(lambda record: not getattr(record, "upload_detail", False))
 
     log_folder = Path.cwd() / "bunkr_uploader_logs"
     log_folder.mkdir(exist_ok=True)
@@ -66,7 +68,7 @@ async def setup_logger() -> AsyncGenerator[Callable[[object], None]]:
 
     log_file_path = log_folder / name
     jsonl_path = log_file_path.with_suffix(".results.jsonl")
-    with log_file_path.open("w", encoding="utf8") as file_out:
+    with log_file_path.open("w", encoding="utf8") as file_out, contextlib.ExitStack() as cleanup:
         file_handler = RichHandler(
             show_time=True,
             rich_tracebacks=True,
@@ -74,7 +76,9 @@ async def setup_logger() -> AsyncGenerator[Callable[[object], None]]:
             level=logging.DEBUG,
             console=Console(file=file_out, width=500),
         )
-        logger.addHandler(file_handler)
+        for handler in (console_handler, file_handler):
+            logger.addHandler(handler)
+            cleanup.callback(logger.removeHandler, handler)
         async with asyncio.TaskGroup() as tg:
             write_lock = asyncio.Lock()
 

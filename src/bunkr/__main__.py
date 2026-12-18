@@ -26,8 +26,9 @@ async def _upload(path: Path, recurse: bool, config: Config) -> None:
             for result in results:
                 info = f"success: {result.result.success}, url: {result.result.files[0].url}"
                 logger.info(f"{result.file.name}: {info}")
+            verified = await client.verify(results)
 
-    if any(not result.result.success for result in results):
+    if not verified or any(not result.result.success for result in results):
         raise SystemExit(1)
 
 

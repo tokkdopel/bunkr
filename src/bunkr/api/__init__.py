@@ -2,11 +2,13 @@ import asyncio
 import dataclasses
 import itertools
 import logging
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator, Callable, Mapping
 from json import dumps as json_dumps
 from typing import Any, Self
 
 from aiohttp import ClientSession, ClientTimeout, FormData
+from aiohttp.abc import AbstractStreamWriter
+from aiohttp.payload import BytesPayload
 from multidict import CIMultiDict
 from pydantic.type_adapter import TypeAdapter
 from yarl import URL
@@ -17,6 +19,7 @@ from bunkr.api.responses import (
     Album,
     CreateAlbumResponse,
     InfoResponse,
+    ListedUpload,
     NodeResponse,
     UploadResponse,
     VerifyTokenResponse,
@@ -26,8 +29,25 @@ from bunkr.api.upload import Chunk, FileUpload
 _API_ENTRYPOINT = URL("https://dash.bunkr.cr/api/")
 _SEMAPHORE = asyncio.Semaphore(50)
 _parse_albums = TypeAdapter(list[Album]).validate_python
+_parse_uploads = TypeAdapter(list[ListedUpload]).validate_python
 
 logger = logging.getLogger(__name__)
+
+
+class _UploadPayload(BytesPayload):
+    """Report file bytes written without counting multipart headers."""
+
+    def __init__(self, data: bytes, mimetype: str, advance: Callable[[int], None]):
+        super().__init__(data, content_type=mimetype)
+        self.advance = advance
+
+    async def write(self, writer: AbstractStreamWriter) -> None:
+        block_size = 64 * 1024
+        data = memoryview(self._value)
+        for offset in range(0, len(data), block_size):
+            block = data[offset : offset + block_size]
+            await writer.write(block)
+            self.advance(len(block))
 
 
 @dataclasses.dataclass(slots=True)
@@ -100,6 +120,10 @@ class BunkrAPI:
             ) as resp,
         ):
             data = await resp.json()
+            if isinstance(path_or_url, str) and path_or_url.startswith("uploads/"):
+                # A verification page may contain unrelated files from the account.
+                logger.debug("%s %s %d", method, resp.url.path, resp.status)
+                return data
             record = {
                 "url": resp.url,
                 "headers": dict(resp.headers),
@@ -161,6 +185,31 @@ class BunkrAPI:
             if len(new_albums) < 50:
                 break
 
+    async def list_uploads(self, album_id: str | None) -> list[ListedUpload]:
+        """Read the complete destination. A partial listing cannot establish absence."""
+        headers = {"Filters": f"albumid:{album_id or '-'}"}
+        expected = int(album_id) if album_id else None
+        entries: dict[int, ListedUpload] = {}
+        for page in itertools.count():
+            response = await self._request_json(f"uploads/{page}", headers=headers)
+            if isinstance(response, dict):
+                if response.get("success") is False or "files" not in response:
+                    raise ValueError("Invalid upload listing")
+                response = response["files"]
+            files = _parse_uploads(response)
+            if not files:
+                break
+            previous = len(entries)
+            for file in files:
+                if (file.albumid or None) != expected:
+                    raise ValueError("Upload listing did not respect the album filter")
+                entries[file.id] = file
+            if len(entries) == previous:
+                raise ValueError("Repeated upload listing page")
+            if len(files) < 50:
+                break
+        return list(entries.values())
+
     async def public_album(self, url_or_slug: URL | str, /) -> PublicAlbum:
         url = (
             URL(f"https://bunkr.cr/a/{url_or_slug}", encoded="%" in url_or_slug)
@@ -194,13 +243,16 @@ class BunkrAPI:
         upload: FileUpload,
         server: URL,
         album_id: str | None = None,
+        *,
+        on_progress: Callable[[int], None] | None = None,
     ) -> UploadResponse:
         upload.album_id = upload.album_id or album_id
         try:
-            form = FormData()
+            form = _upload_form(upload)
+            data = await asyncio.to_thread(upload.path.read_bytes)
             form.add_field(
                 "files[]",
-                value=await asyncio.to_thread(upload.path.read_bytes),
+                value=_UploadPayload(data, upload.mimetype, on_progress) if on_progress else data,
                 filename=upload.upload_name,
                 content_type=upload.mimetype,
             )
@@ -271,8 +323,15 @@ class ApiProxy:
         await self._api.__aexit__(*args)
 
 
+def _upload_form(file: FileUpload) -> FormData:
+    # Bunkr stores the multipart filename literally, including aiohttp's default %20.
+    # Keep percent encoding for control characters that could break a part header.
+    needs_encoding = any(ord(char) < 32 or ord(char) == 127 for char in file.upload_name)
+    return FormData(quote_fields=needs_encoding)
+
+
 def _create_chunk_form(file: FileUpload, chunk: Chunk, chunk_size: int) -> FormData:
-    form = FormData()
+    form = _upload_form(file)
     form.add_fields(
         ("dzuuid", file.uuid),
         ("dzchunkindex", str(chunk.index)),

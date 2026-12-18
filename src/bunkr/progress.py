@@ -4,41 +4,60 @@ from collections.abc import Callable, Generator
 from contextvars import ContextVar
 from typing import Self
 
+from rich import filesize
 from rich.progress import (
     BarColumn,
     DownloadColumn,
     Progress,
+    ProgressColumn,
     SpinnerColumn,
+    Task,
+    TextColumn,
     TimeRemainingColumn,
-    TransferSpeedColumn,
 )
+from rich.table import Column
+from rich.text import Text
 
 from bunkr.logger import CONSOLE
 
 _progress: ContextVar[Progress] = ContextVar("_progress")
 
 
+class UploadSpeedColumn(ProgressColumn):
+    def render(self, task: Task) -> Text:
+        # A small file can fit in the socket buffer before the server responds.
+        elapsed = task.elapsed or 0
+        if task.finished or elapsed < 0.5 or not task.completed:
+            return Text("?", style="progress.data.speed")
+        return Text(f"{filesize.decimal(task.completed / elapsed)}/s", style="progress.data.speed")
+
+
 @contextlib.contextmanager
 def new_progress() -> Generator[None]:
-    token = _progress.set(
-        Progress(
-            SpinnerColumn(),
-            "[progress.description]{task.description}",
-            BarColumn(bar_width=None),
-            "[progress.percentage]{task.percentage:>6.2f}%",
-            "━",
-            DownloadColumn(),
-            "━",
-            TransferSpeedColumn(),
-            "━",
-            TimeRemainingColumn(),
-            console=CONSOLE,
-            expand=True,
-            transient=True,
-        )
+    uploads = Progress(
+        SpinnerColumn(),
+        TextColumn(
+            "{task.description}",
+            markup=False,
+            table_column=Column(max_width=max(12, CONSOLE.width // 3), no_wrap=True),
+        ),
+        BarColumn(bar_width=None),
+        "[progress.percentage]{task.percentage:>6.2f}%",
+        "━",
+        DownloadColumn(),
+        "━",
+        UploadSpeedColumn(),
+        "━",
+        TimeRemainingColumn(),
+        console=CONSOLE,
+        disable=not CONSOLE.is_interactive,
+        expand=True,
+        transient=True,
     )
+    token = _progress.set(uploads)
     try:
-        yield
+        with uploads:
+            yield
     finally:
         _progress.reset(token)
 

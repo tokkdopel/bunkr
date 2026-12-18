@@ -81,6 +81,15 @@ class UploadResponse(_Response):
     files: list[FileResponse] = []
 
 
+class ListedUpload(BaseModel):
+    id: int
+    albumid: int | None
+    size: int
+    slug: str | None = None
+    name: str | None = None
+    original: str | None = None
+
+
 class CreateAlbumResponse(_Response):
     id: int
 

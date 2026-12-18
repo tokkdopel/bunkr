@@ -11,6 +11,7 @@
 - Parallel uploads
 - Retries
 - Progress bars
+- Automatic upload verification
 
 <div align="center">
 
@@ -19,6 +20,21 @@
 ![Preview2](https://raw.githubusercontent.com/NTFSvolume/bunkrr-uploader/refs/heads/master/assets/preview2.png)
 
 </div>
+
+### Upload verification
+
+After each `bunkr upload`, the CLI checks the files that the server accepted against
+the selected album. Without `-n`, it checks uploads without an album. The original
+per-file log lines and JSONL records report the upload responses. The final summary
+reports how many of those files were found in the destination.
+
+The check uses the file link identifier and size. When an identifier is unavailable,
+it compares the decoded filename and size. A remote file counts only once.
+If files are missing or the listing fails, the CLI reads the destination again after
+one second. It lists missing filenames or reports an incomplete check and exits
+with status 1 if a problem remains. It never resends or moves files during verification.
+
+Directory uploads ignore `uploaded_bunkr.log` left by other uploaders.
 
 ```shell
 Usage: bunkr upload --token STR [OPTIONS] PATH

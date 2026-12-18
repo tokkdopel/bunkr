@@ -1,0 +1,89 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections import defaultdict
+from typing import TYPE_CHECKING
+from urllib.parse import unquote
+
+from aiohttp import ClientError
+
+if TYPE_CHECKING:
+    from bunkr.api import BunkrAPI
+    from bunkr.api.responses import ListedUpload
+    from bunkr.uploader import FileUploadResult
+
+logger = logging.getLogger(__name__)
+
+
+def missing_uploads(
+    results: list[FileUploadResult], remote: list[ListedUpload]
+) -> list[FileUploadResult]:
+    """Match each remote file at most once, preferring the returned /f/ identifier."""
+    by_slug = {file.slug: file for file in remote if file.slug}
+    by_name = defaultdict(list)
+    for file in remote:
+        for name in {file.original, file.name}:
+            if name:
+                by_name[unquote(name), file.size].append(file)
+
+    used = set()
+    missing = []
+    for result in results:
+        upload = result.file
+        response = result.result.files[0]
+        url = response.url
+        slug = url.name if url and url.path.startswith("/f/") else None
+        match = by_slug.get(slug) if slug else None
+        if not match:
+            # Some listings omit the slug. A name match must never override a different slug.
+            match = next(
+                (
+                    file
+                    for name in (response.name, upload.upload_name)
+                    for file in by_name.get((name, upload.size), ())
+                    if file.id not in used and not (slug and file.slug)
+                ),
+                None,
+            )
+        if match and match.id not in used and match.size == upload.size:
+            used.add(match.id)
+        else:
+            missing.append(result)
+    return missing
+
+
+async def verify_uploads(api: BunkrAPI, results: list[FileUploadResult]) -> bool:
+    """Check accepted uploads without retrying any writes or changing album membership."""
+    accepted = [result for result in results if result.result.success]
+    if not accepted:
+        return True
+
+    album_id = accepted[0].file.album_id
+    destination = f"album {album_id}" if album_id else "unassigned uploads"
+    missing = accepted
+    for attempt in range(2):
+        if attempt:
+            # Newly accepted uploads may take a moment to appear in the listing.
+            await asyncio.sleep(1)
+        try:
+            remote = await api.list_uploads(album_id)
+        except (ClientError, TimeoutError, ValueError) as exc:
+            if attempt:
+                logger.error("Verification incomplete for %s (%s)", destination, type(exc).__name__)
+                return False
+        else:
+            missing = missing_uploads(accepted, remote)
+            if not missing:
+                break
+
+    for result in missing:
+        logger.warning("Missing from %s: %s", destination, result.file.name)
+    logger.info(
+        "Verified %s | Present: %d/%d | Missing: %d",
+        destination,
+        len(accepted) - len(missing),
+        len(accepted),
+        len(missing),
+    )
+    return not missing
