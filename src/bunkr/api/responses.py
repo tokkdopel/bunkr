@@ -4,9 +4,13 @@ from datetime import datetime, timedelta
 from typing import Annotated
 
 import yarl
-from pydantic import BaseModel, ByteSize, HttpUrl, PlainValidator
+from pydantic import BaseModel, ByteSize, HttpUrl, PlainSerializer, PlainValidator
 
-HttpURL = Annotated[yarl.URL, PlainValidator(lambda url: yarl.URL(str(HttpUrl(url))))]
+HttpURL = Annotated[
+    yarl.URL,
+    PlainValidator(lambda url: yarl.URL(str(HttpUrl(url)))),
+    PlainSerializer(str, return_type=str, when_used="json"),
+]
 
 
 @dataclasses.dataclass(slots=True)
