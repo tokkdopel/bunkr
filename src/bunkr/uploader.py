@@ -35,15 +35,11 @@ class FileUploadResult:
 
     _serializer: ClassVar[Callable[[Self], bytes] | None] = None
 
-    @classmethod
-    def __new__(cls) -> Self:
+    def __str__(self) -> str:
+        cls = type(self)
         if cls._serializer is None:
             cls._serializer = TypeAdapter(cls).dump_json
-        return super(FileUploadResult, cls).__new__(cls)
-
-    def __str__(self) -> str:
-        assert self._serializer is not None
-        return self._serializer(self).decode()
+        return cls._serializer(self).decode()
 
 
 @dataclasses.dataclass(slots=True)
