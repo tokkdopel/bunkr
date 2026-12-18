@@ -36,7 +36,7 @@ Upload a file or files to bunkr
 │    --concurrent-uploads -c  Maximum parallel uploads to do at once [default: 2]                                                                    │
 │    --chunk-size             Size of chunks to use for uploads. 0 or None will use the server's maximum chunk size                                  │
 │    --public --no-public     Make all uploaded files public [default: True]                                                                         │
-│    --retries -R             How many times to retry a failed file upload [default: 1]                                                              │
+│    --retries -R             Maximum upload attempts per file, including the first [default: 3]                                                     │
 │    --chunk-retries          How many times to retry a failed chunk upload [default: 2]                                                             │
 │    --delay                  How many seconds to wait in between failed upload attempts [default: 1.0]  
 ```

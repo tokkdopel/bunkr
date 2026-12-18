@@ -6,11 +6,12 @@ import datetime  # noqa: TC003
 import logging
 from typing import TYPE_CHECKING, ClassVar, Self
 
+from aiohttp import ClientConnectionError, ClientPayloadError, ClientResponseError
 from pydantic import TypeAdapter
 
 from bunkr import aio, progress
 from bunkr.api import ApiProxy, BunkrAPI
-from bunkr.api.errors import ChunkUploadError, FileUploadError
+from bunkr.api.errors import ChunkUploadError, FileUploadError, is_bad_gateway
 from bunkr.api.responses import FileResponse, UploadResponse
 from bunkr.api.upload import Chunk, FileUpload
 from bunkr.logger import utc_now
@@ -25,6 +26,11 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+_NODE_ATTEMPTS = 3
+
+
+def _failed_upload(upload: FileUpload) -> UploadResponse:
+    return UploadResponse(success=False, files=[FileResponse(name=upload.uuid, url=None)])
 
 
 @dataclasses.dataclass(slots=True)
@@ -82,9 +88,10 @@ class BunkrUploader(ApiProxy):
             logger.debug(msg)
             try:
                 await self._api.upload_chunk(upload, server, chunk)
+                return
 
             except ChunkUploadError as e:
-                if attempt < self.config.chunk_retries - 1:
+                if attempt < self.config.chunk_retries - 1 and not is_bad_gateway(e.__cause__):
                     logger.error(str(e))
                     await asyncio.sleep(self.config.delay)
                     continue
@@ -107,19 +114,45 @@ class BunkrUploader(ApiProxy):
                     msg = f"{cause} (attempt {attempt + 1}/{self.config.retries})"
                     logger.error(msg)
                     await asyncio.sleep(self.config.delay)
+                    if is_bad_gateway(cause):
+                        server = await self._request_upload_server(previous=server)
                     continue
 
                 msg = f"Skipping upload of '{upload.path}' after {self.config.retries} failed attempt(s) ({str(cause)[:40]}"
                 logger.error(msg, exc_info=cause)
 
-        return UploadResponse(success=False, files=[FileResponse(name=upload.uuid, url=None)])
+        return _failed_upload(upload)
 
-    async def _request_upload_server(self) -> URL:
-        node_response = await self._api.node()
-        if not node_response.success:
-            raise RuntimeError("Unable to get server to upload")
+    async def _request_upload_server(self, *, previous: URL | None = None) -> URL:
+        # The node endpoint may return the same server after a 502.
+        for attempt in range(1, _NODE_ATTEMPTS + 1):
+            try:
+                node_response = await self._api.node()
+            except (
+                ClientConnectionError,
+                ClientPayloadError,
+                ClientResponseError,
+                TimeoutError,
+            ) as e:
+                if isinstance(e, ClientResponseError) and e.status not in (500, 502, 503, 504):
+                    raise
+                if attempt == _NODE_ATTEMPTS:
+                    raise
+                logger.warning("Node lookup failed (%d/%d): %s", attempt, _NODE_ATTEMPTS, e)
+                await asyncio.sleep(self.config.delay)
+                continue
 
-        return node_response.url.with_path("/api/")
+            if not node_response.success:
+                raise RuntimeError("Unable to get server to upload")
+
+            server = node_response.url.with_path("/api/")
+            if server != previous:
+                if previous is not None:
+                    logger.info("HTTP 502: switching from %s to %s", previous, server)
+                return server
+
+        logger.warning("No alternative server returned after HTTP 502. Retrying %s", server)
+        return server
 
     async def _get_album_id(self, album_name: str) -> int:
         album_name_ci = album_name.casefold()
@@ -178,7 +211,7 @@ class BunkrUploader(ApiProxy):
             album_id = str(await self._get_album_id(album))
             logger.debug(f"album id: '{album_id}'")
 
-        tasks: list[asyncio.Task[FileUploadResult | None]] = []
+        tasks: list[asyncio.Task[FileUploadResult]] = []
 
         with progress.new_progress():
             async with asyncio.TaskGroup() as tg:
@@ -188,11 +221,9 @@ class BunkrUploader(ApiProxy):
                         tg.create_task(self._try_upload(file, album_id)),
                     )
 
-        return [result for t in tasks if (result := t.result()) if not None]
+        return [task.result() for task in tasks]
 
-    async def _try_upload(
-        self, upload: FileUpload, album_id: str | None
-    ) -> FileUploadResult | None:
+    async def _try_upload(self, upload: FileUpload, album_id: str | None) -> FileUploadResult:
         upload.album_id = album_id
         try:
             server = await self._request_upload_server()
@@ -200,12 +231,13 @@ class BunkrUploader(ApiProxy):
             response = await self._upload(upload, server)
         except Exception:
             logger.exception(f"Upload of '{upload.path}' failed")
-        else:
-            result = FileUploadResult(upload, response)
-            self.upload_callback(result)
-            return result
+            response = _failed_upload(upload)
         finally:
             self._sem.release()
+
+        result = FileUploadResult(upload, response)
+        self.upload_callback(result)
+        return result
 
 
 def _get_files(path: Path, *, recurse: bool) -> list[Path]:

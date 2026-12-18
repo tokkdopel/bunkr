@@ -2,8 +2,14 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from aiohttp import ClientResponseError
+
 if TYPE_CHECKING:
     from bunkr.api.upload import Chunk, FileUpload
+
+
+def is_bad_gateway(error: BaseException | None) -> bool:
+    return isinstance(error, ClientResponseError) and error.status == 502
 
 
 class BunkrUploaderError(Exception): ...

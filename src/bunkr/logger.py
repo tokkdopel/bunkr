@@ -76,12 +76,18 @@ async def setup_logger() -> AsyncGenerator[Callable[[object], None]]:
         )
         logger.addHandler(file_handler)
         async with asyncio.TaskGroup() as tg:
+            write_lock = asyncio.Lock()
+
+            def append_result(result: object) -> None:
+                with jsonl_path.open("a", encoding="utf8") as file_io:
+                    file_io.write(f"{result!s}\n")
+
+            async def save_result(result: object) -> None:
+                # Concurrent appends can overwrite each other on Windows.
+                async with write_lock:
+                    await asyncio.to_thread(append_result, result)
 
             def write_jsonl(result: object) -> None:
-                def dump():
-                    with jsonl_path.open("a", encoding="utf8") as file_io:
-                        _ = file_io.write(f"{result!s}\n")
-
-                _ = tg.create_task(asyncio.to_thread(dump))
+                tg.create_task(save_result(result))
 
             yield write_jsonl

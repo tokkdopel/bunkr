@@ -20,8 +20,8 @@ class Config(BaseModel, defer_build=True):
     public: bool = True
     "Make all uploaded files public"
 
-    retries: Annotated[int, Parameter(alias="-R")] = Field(default=1, gt=0)
-    "How many times to retry a failed file upload"
+    retries: Annotated[int, Parameter(alias="-R")] = Field(default=3, gt=0)
+    "Maximum upload attempts per file, including the first"
 
     chunk_retries: int = Field(default=2, gt=0)
     "How many times to retry a failed chunk upload"
