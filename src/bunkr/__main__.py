@@ -27,6 +27,9 @@ async def _upload(path: Path, recurse: bool, config: Config) -> None:
                 info = f"success: {result.result.success}, url: {result.result.files[0].url}"
                 logger.info(f"{result.file.name}: {info}")
 
+    if any(not result.result.success for result in results):
+        raise SystemExit(1)
+
 
 app = App(
     name=__package_name__,

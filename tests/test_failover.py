@@ -4,7 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from aiohttp import ClientResponseError, RequestInfo
+from aiohttp import ClientConnectionError, ClientResponseError, RequestInfo
 from multidict import CIMultiDict, CIMultiDictProxy
 from yarl import URL
 
@@ -58,6 +58,46 @@ class FailoverTests(unittest.IsolatedAsyncioTestCase):
             await self.run_upload(b"a", [http_error(502), SAME_NODE, NEW_NODE, OK]),
             (True, [FIRST / "upload", "node", "node", SECOND / "upload"], []),
         )
+
+    async def test_transient_lookup_failure_does_not_consume_an_upload_attempt(self):
+        for error in (http_error(503), TimeoutError(), ClientConnectionError()):
+            with self.subTest(error=type(error).__name__):
+                replies = [http_error(502), error, NEW_NODE, OK]
+                self.assertEqual(
+                    await self.run_upload(b"a", replies, retries=2),
+                    (True, [FIRST / "upload", "node", "node", SECOND / "upload"], []),
+                )
+
+    async def test_failed_lookup_keeps_both_batch_results(self):
+        for status, attempts in ((503, 3), (403, 1)):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
+                saved = []
+                config = Config(token="test", concurrent_uploads=1, delay=0)
+                client = BunkrUploader(config, upload_callback=saved.append)
+                files = []
+                for name in ("first.jpg", "second.jpg"):
+                    path = Path(tmp) / name
+                    path.write_bytes(b"a")
+                    files.append(FileUpload.create(path))
+
+                replies = [SAME_NODE, http_error(502)]
+                replies.extend(http_error(status) for _ in range(attempts))
+                replies.extend([NEW_NODE, OK])
+                request = AsyncMock(side_effect=replies)
+                info = SimpleNamespace(chunkSize=SimpleNamespace(max=2))
+                with (
+                    patch.object(BunkrUploader, "_prepare_uploads", return_value=tuple(files)),
+                    patch.object(BunkrAPI, "check", return_value=info),
+                    patch.object(BunkrAPI, "_request_json", new=request),
+                    self.assertLogs("bunkr.uploader", level="ERROR"),
+                ):
+                    results = await client.upload(Path(tmp))
+
+                self.assertEqual([r.file for r in results], files)
+                self.assertEqual(saved, results)
+                self.assertEqual([r.result.success for r in results], [False, True])
+                self.assertIsNone(results[0].result.files[0].url)
+                self.assertEqual(request.await_count, attempts + 4)
 
     async def test_only_node_available_has_bounded_lookup(self):
         self.assertEqual(
